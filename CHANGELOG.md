@@ -1,5 +1,51 @@
 # Changelog
 
+## [2.1.0](https://github.com/infinidysk/infinidysk/compare/v2.0.0...v2.1.0) (2026-12-02)
+
+
+### Features
+
+* **nntp:** route every Usenet provider connection through an optional SOCKS5 proxy ([#2021](https://github.com/infinidysk/infinidysk/issues/2021)) ([7e1053a](https://github.com/infinidysk/infinidysk/commit/7e1053af7f49b506907ba36b772eaab3221bf80e))
+* **ui:** remove files and whole folders straight from the Explorer row menu ([#2014](https://github.com/infinidysk/infinidysk/issues/2014)) ([e934376](https://github.com/infinidysk/infinidysk/commit/e93437634a6e6c75d7629dd2080669aa74da2036))
+
+
+### Bug Fixes
+
+* **api:** support bundles no longer leak API keys spelled with a hyphen or other common names ([#2003](https://github.com/infinidysk/infinidysk/issues/2003)) ([3ff7678](https://github.com/infinidysk/infinidysk/commit/3ff76785f5d14d252e0dd95ba8764c9c3f7af6b9))
+* **arr:** a season pack at the end of a very long Arr queue is no longer judged on part of its episodes ([#2032](https://github.com/infinidysk/infinidysk/issues/2032)) ([9058550](https://github.com/infinidysk/infinidysk/commit/9058550e8af2cc641c5bbcc47c1aefe16c7e4bce))
+* **arr:** show when an Arr queue is too long to read in full ([#2031](https://github.com/infinidysk/infinidysk/issues/2031)) ([5064137](https://github.com/infinidysk/infinidysk/commit/5064137acd4384d818e2bf7e710cf4e846fc66f1))
+* **auth:** repeated wrong passwords now slow down sign-in from that client ([#2001](https://github.com/infinidysk/infinidysk/issues/2001)) ([071aca7](https://github.com/infinidysk/infinidysk/commit/071aca7036623640fc67d7fcbb8deb76850fdd97))
+* **db:** a download that returns to history while remove unlinked files runs is kept on PostgreSQL ([#2017](https://github.com/infinidysk/infinidysk/issues/2017)) ([c43d1d4](https://github.com/infinidysk/infinidysk/commit/c43d1d4bc9861094bd7b7eca737cf98fa70655c2))
+* **db:** fold names in Rust for searches and sibling-name checks ([#2010](https://github.com/infinidysk/infinidysk/issues/2010)) ([aa4946b](https://github.com/infinidysk/infinidysk/commit/aa4946b083409f2b1eaec08823fba176fce452ad))
+* **deps:** Bump cross-spawn from 7.0.6 to 7.1.2 in /ui ([#2046](https://github.com/infinidysk/infinidysk/issues/2046)) ([72fae40](https://github.com/infinidysk/infinidysk/commit/72fae40e8f1cae83917e12e6c00a955a1c473dad))
+* **deps:** Bump ipnet ([#2041](https://github.com/infinidysk/infinidysk/issues/2041)) ([c886451](https://github.com/infinidysk/infinidysk/commit/c88645166fd1cc5cff4f0b53dbf8591f27f26e7e))
+* **deps:** Bump lucide-react in /ui in the npm-minor-patch group ([#2039](https://github.com/infinidysk/infinidysk/issues/2039)) ([fd49b76](https://github.com/infinidysk/infinidysk/commit/fd49b76ed608dcd2843216c25929f1b5ab5c2e82))
+* **deps:** update infinidysk-fuse to 0.12.0 ([#2020](https://github.com/infinidysk/infinidysk/issues/2020)) ([2624fee](https://github.com/infinidysk/infinidysk/commit/2624feeb730553f3a3a83fd5ed1b0fa77b7b161c))
+* **docker:** preserve the v prefix on rolling release tags ([#2045](https://github.com/infinidysk/infinidysk/issues/2045)) ([5c4b74b](https://github.com/infinidysk/infinidysk/commit/5c4b74b6ad4c3939f6ab19e8b538d94a283e8295))
+* **health:** a playback problem no longer erases damage a health check had just recorded ([#2023](https://github.com/infinidysk/infinidysk/issues/2023)) ([55c3ff3](https://github.com/infinidysk/infinidysk/commit/55c3ff34912149ff2f7e6ae0f954ed7499fa023c))
+* **health:** a restart no longer blocklists a repair's release again in its Arr ([#2007](https://github.com/infinidysk/infinidysk/issues/2007)) ([635bd8a](https://github.com/infinidysk/infinidysk/commit/635bd8aec0cf575db369807b377388d93e81cfc7))
+* **health:** check suspect files before new imports once confirmation is due ([#2012](https://github.com/infinidysk/infinidysk/issues/2012)) ([b42615e](https://github.com/infinidysk/infinidysk/commit/b42615ed372439be8da49bd6bc9787a64a2678cb))
+* **import:** installs upgraded from 1.x no longer lose library links to files the import skipped ([#2011](https://github.com/infinidysk/infinidysk/issues/2011)) ([70764e4](https://github.com/infinidysk/infinidysk/commit/70764e49765a99e15cd10c410f3449886e107428))
+* **import:** STRM files carried over from 1.x are cleaned up with their download history ([#2004](https://github.com/infinidysk/infinidysk/issues/2004)) ([968cc07](https://github.com/infinidysk/infinidysk/commit/968cc07d8b1857caba408104dd221babaaf52c96))
+* **import:** the dead link review no longer ends early or removes a link you did not confirm ([#2048](https://github.com/infinidysk/infinidysk/issues/2048)) ([32c03a1](https://github.com/infinidysk/infinidysk/commit/32c03a1faa9978744b476e45e617194d92c01a07))
+* **mount:** the mount background request setting now applies in rootless containers and from the first read ([#2030](https://github.com/infinidysk/infinidysk/issues/2030)) ([7559656](https://github.com/infinidysk/infinidysk/commit/755965647366c4c05eeff14b5ae4b9ea4c06d51b))
+* **mount:** warn about a private parent mount on Kubernetes and other containers ([#2027](https://github.com/infinidysk/infinidysk/issues/2027)) ([e119eed](https://github.com/infinidysk/infinidysk/commit/e119eed1837fb680ab5fd4755c26f3fde235b44e))
+* **queue:** an import stuck on hung provider requests is retried even with a small connection limit ([#2009](https://github.com/infinidysk/infinidysk/issues/2009)) ([bfca460](https://github.com/infinidysk/infinidysk/commit/bfca4607799ce5efde8d083159a743faecf4e402))
+* **queue:** an NZB with a duplicate article listed early now imports ([#2025](https://github.com/infinidysk/infinidysk/issues/2025)) ([a1c70f0](https://github.com/infinidysk/infinidysk/commit/a1c70f05e26c094446000c2ecef7fc5a525b635d))
+* **queue:** bzip2-compressed and UTF-16 NZBs now import instead of failing ([#2024](https://github.com/infinidysk/infinidysk/issues/2024)) ([694c0e2](https://github.com/infinidysk/infinidysk/commit/694c0e275bb8ba6e86b648f45d76645ff6cbff14))
+* **queue:** deleting a job that is downloading stops it right away ([#2005](https://github.com/infinidysk/infinidysk/issues/2005)) ([5df2810](https://github.com/infinidysk/infinidysk/commit/5df2810b09e46b9c3889e9425decd3d01a8b5661))
+* remove unlinked files no longer deletes a file after one run that could not see its link ([#2015](https://github.com/infinidysk/infinidysk/issues/2015)) ([f6caee4](https://github.com/infinidysk/infinidysk/commit/f6caee4cb8e1df87d2402141584c3693ff984504))
+* remove unlinked files waits for review when part of the library looks out of view ([#2016](https://github.com/infinidysk/infinidysk/issues/2016)) ([f0ff5ca](https://github.com/infinidysk/infinidysk/commit/f0ff5cadcfe855a383a469ec725e99460a65de15))
+* **sab:** jobs added by URL take the indexer's NZB name instead of a time-based name ([#2028](https://github.com/infinidysk/infinidysk/issues/2028)) ([d8a24e3](https://github.com/infinidysk/infinidysk/commit/d8a24e338f3c40e1b42cfce2c0cd796f78bdb3ac))
+* **ui:** keep Explorer file details readable on narrow screens ([#2013](https://github.com/infinidysk/infinidysk/issues/2013)) ([15e4066](https://github.com/infinidysk/infinidysk/commit/15e4066b02b2f6943f3f0499d4c5d73ca129b5a6))
+* **webdav:** a restart no longer loses the count of STRM files still using the 1.x link form ([#2006](https://github.com/infinidysk/infinidysk/issues/2006)) ([5cfaf14](https://github.com/infinidysk/infinidysk/commit/5cfaf14df157e3d275a9ff1cb32939967478a50c))
+* **webdav:** links an Arr deleted from completed downloads no longer come back during a long import ([#2008](https://github.com/infinidysk/infinidysk/issues/2008)) ([12d00e0](https://github.com/infinidysk/infinidysk/commit/12d00e040045482c3f7c13d09e0af2dd52f082b2))
+
+
+### Performance Improvements
+
+* **stream:** reading a segment that is still downloading uses less CPU ([#2043](https://github.com/infinidysk/infinidysk/issues/2043)) ([b91be24](https://github.com/infinidysk/infinidysk/commit/b91be24a57b0c1311f86c356ef44bd3cee934b9e))
+
 ## [2.0.0](https://github.com/infinidysk/infinidysk/compare/v2.0.0-beta.12...v2.0.0) (2026-12-01)
 
 
