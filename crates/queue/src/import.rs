@@ -377,6 +377,17 @@ impl Held {
     }
 }
 
+/// What a job keeps of a file's last article: the ends of a RAR volume's, where the headers
+/// closing it lie; any other file's whole, since media structure reads (an MP4 `moov`)
+/// land anywhere in it.
+fn last_held(data: &Bytes, rar: bool) -> Held {
+    if rar {
+        Held::ends(data, TAIL)
+    } else {
+        Held::whole(data.clone())
+    }
+}
+
 /// A file's first article: where yEnc places it, and what the job keeps of it.
 #[derive(Clone)]
 struct First {
@@ -387,10 +398,10 @@ struct First {
 }
 
 impl First {
-    /// Keeps only the ends of the first article of a later volume of file `name`, posted
-    /// in `articles` articles: its headers are all later steps read from it.
-    fn new(body: Body, name: &str, articles: usize) -> Self {
-        let held = if later_volume(name, &body.data) {
+    /// Keeps only the ends of the first article of a later RAR volume posted in `articles`
+    /// articles: its headers are all later steps read from it.
+    fn new(body: Body, articles: usize) -> Self {
+        let held = if later_volume(&body.data) {
             Held::ends(&body.data, if articles == 1 { TAIL } else { 0 })
         } else {
             Held::whole(body.data)
@@ -404,27 +415,24 @@ impl First {
     }
 }
 
-/// Whether file `name`, starting with `head`, is a later volume of an archive or split
-/// set. Members, and so their first health check, usually start in the first volume,
-/// which is read whole. Unknown is not later.
-fn later_volume(name: &str, head: &[u8]) -> bool {
-    if head.starts_with(PAR2_MAGIC) {
-        return false;
-    }
-    if matches!(
+/// Whether `head`, the first article of a file, is the start of a later RAR volume whose
+/// first member continues from the volume before and runs past this article: then only
+/// the headers at its start are read again. Unknown is not later, and so are other sets:
+/// their articles stay whole.
+fn later_volume(head: &[u8]) -> bool {
+    if !matches!(
         infinidysk_archive::detect(head),
         Some(Format::Rar4 | Format::Rar5)
     ) {
-        // The main header says; past it, the first file header ends the look.
-        let mut scanner = rar::Scanner::new();
-        return matches!(scanner.next(0, head), Ok(rar::Step::Entry(_))) && !scanner.volume().first;
+        return false;
     }
-    match names::classify(name) {
-        Kind::SevenZip { volume, .. } => volume > 0,
-        // `.000` or `.001` starts a split set.
-        Kind::Split { volume, .. } => volume > 1,
-        _ => false,
-    }
+    // The first entry decides, not the main header: RAR 2.x never flags the first volume.
+    // An entry starting here, or ending inside this article, puts a member header where a
+    // first health check or the set scan reads it.
+    matches!(
+        rar::Scanner::new().next(0, head),
+        Ok(rar::Step::Entry(e)) if e.split_before && e.data.end >= head.len() as u64
+    )
 }
 
 /// A file read through its segments: a posted file, or an archive member that is itself
@@ -637,15 +645,10 @@ async fn plan(
         );
     job.progress.plan(Step::Headers, nzb.files.len() + rest);
     let firsts = join_all(nzb.files.iter().map(|f| {
-        let (job, id, name, articles) = (
-            Arc::clone(job),
-            f.segments[0].id.clone(),
-            f.name().to_owned(),
-            f.segments.len(),
-        );
+        let (job, id, articles) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
         async move {
             let body = fetch(&job, &id, Some(0)).await?;
-            Ok::<_, Error>(body.map(|body| First::new(body, &name, articles)))
+            Ok::<_, Error>(body.map(|body| First::new(body, articles)))
         }
     }))
     .await
@@ -1260,7 +1263,7 @@ async fn layout(
                 (Some(last), Some(b))
                     if b.offset == part * (n - 1) && b.data.len() as u64 == last =>
                 {
-                    cached.push((ids[tail].clone(), Held::ends(&b.data, TAIL)));
+                    cached.push((ids[tail].clone(), last_held(&b.data, archive)));
                     trusted = true;
                     uniform(ids, last)
                 }
@@ -1274,7 +1277,7 @@ async fn layout(
                 {
                     tracing::debug!(file = name, claimed = total, "posted size disproved");
                     let last = b.data.len() as u64;
-                    cached.push((ids[tail].clone(), Held::ends(&b.data, TAIL)));
+                    cached.push((ids[tail].clone(), last_held(&b.data, archive)));
                     trusted = true;
                     uniform(ids, last)
                 }
@@ -2614,17 +2617,51 @@ mod tests {
             ("Rar5.multi.none.part03.rar", true),
         ] {
             let data = fixture(name);
-            // The headers decide; an obfuscated name says nothing.
-            let head = &data[..HEAD.min(data.len())];
-            assert_eq!(later_volume("q7x2m9p4", head), later, "{name}");
+            // The headers decide; an obfuscated name says nothing. The first article of a
+            // volume posted in several.
+            let head = &data[..4_000];
+            assert_eq!(later_volume(head), later, "{name}");
         }
-        let data = [0; 64];
-        assert!(later_volume("a.7z.002", &data));
-        assert!(!later_volume("a.7z.001", &data));
-        assert!(later_volume("a.mkv.002", &data));
-        assert!(!later_volume("a.mkv.001", &data));
-        assert!(!later_volume("a.mkv", &data));
-        assert!(!later_volume("a.7z.002", PAR2_MAGIC));
+        // Only RAR volumes are cut: other sets are read as on main.
+        assert!(!later_volume(&[0; 64]));
+        assert!(!later_volume(PAR2_MAGIC));
+    }
+
+    /// Clears `clear` in the flags of the RAR4 block at `at` and fixes its header CRC.
+    fn rar4_clear_flags(data: &mut [u8], at: usize, clear: u16) {
+        let flags = u16::from_le_bytes([data[at + 3], data[at + 4]]) & !clear;
+        data[at + 3..at + 5].copy_from_slice(&flags.to_le_bytes());
+        let size = usize::from(u16::from_le_bytes([data[at + 5], data[at + 6]]));
+        let crc = (infinidysk_yenc::crc32(0, &data[at + 2..at + size]) & 0xffff) as u16;
+        data[at..at + 2].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn a_rar_volume_is_later_only_when_its_first_member_continues_into_the_next_article() {
+        // RAR 2.x never sets the main header's first-volume flag (0x0100): the first
+        // volume is still not later.
+        let mut first = fixture("Rar4.multi.part01.rar");
+        rar4_clear_flags(&mut first, 7, 0x0100);
+        let mut scanner = rar::Scanner::new();
+        assert!(matches!(
+            scanner.next(0, &first[..4_000]),
+            Ok(rar::Step::Entry(_))
+        ));
+        assert!(!scanner.volume().first, "the fixture now reads as RAR 2.x");
+        assert!(!later_volume(&first[..4_000]));
+
+        // A later volume opening with a new member, not the rest of one: its header is
+        // read again for the member's first health check.
+        let mut later = fixture("Rar4.multi.part02.rar");
+        let main = usize::from(u16::from_le_bytes([later[12], later[13]]));
+        rar4_clear_flags(&mut later, 7 + main, 0x0001);
+        assert!(!later_volume(&later[..4_000]));
+
+        // The continued member ends inside this article: the next member's header follows
+        // within it, past what a cut article would keep.
+        let whole = fixture("Rar4.multi.part02.rar");
+        assert!(later_volume(&whole[..4_000]));
+        assert!(!later_volume(&whole));
     }
 
     /// Plans `files` posted in `article`-byte articles from a loopback server.
@@ -2747,7 +2784,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_split_set_keeps_only_the_ends_of_its_later_and_last_articles() {
+    async fn split_sets_and_plain_files_keep_their_articles_whole() {
         // Three articles per volume, each longer than both ends together.
         const ARTICLE: usize = 100_000;
         let data: Vec<u8> = (0..600_000u32).map(|i| (i % 251) as u8).collect();
@@ -2757,15 +2794,20 @@ mod tests {
             .map(|(v, i)| (format!("a.mkv.{i:03}"), v.to_vec()))
             .collect();
         let (server, job, _, outputs) = plan_posted(&vols, ARTICLE).await;
-
         let [output] = &outputs[..] else {
             panic!("one joined file")
         };
         assert_eq!(ranges(output), [(0, 300_000), (0, 300_000)]);
         assert_eq!(server.body_commands(), 4);
-        // Whole: the first volume's first article. Start only: the later volume's first.
-        // Both ends: each volume's last.
-        assert_eq!(kept(&job), ARTICLE + HEAD + 2 * (HEAD + TAIL));
+        // Each volume's first and last article, whole: media structure reads land there.
+        assert_eq!(kept(&job), 4 * ARTICLE);
+
+        // A plain MP4 keeps its last article whole: its `moov` may start anywhere in it.
+        let mut mp4 = data[..300_000].to_vec();
+        mp4[4..8].copy_from_slice(b"ftyp");
+        let (server, job, _, _) = plan_posted(&[("a.mp4".to_owned(), mp4)], ARTICLE).await;
+        assert_eq!(server.body_commands(), 2);
+        assert_eq!(kept(&job), 2 * ARTICLE);
     }
 
     #[tokio::test]
