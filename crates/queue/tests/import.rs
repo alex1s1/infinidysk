@@ -339,19 +339,73 @@ async fn import_rar(vols: &[Vec<u8>]) -> infinidysk_db::HistoryEntry {
 
 /// Imports `files` posted in this order as one release.
 async fn import_files(files: &[(String, Vec<u8>)]) -> infinidysk_db::HistoryEntry {
+    import_posted(files, 16 << 10).await.2
+}
+
+/// [`import_files`] in `article`-byte articles; file `i`'s message-ids start `v{i}-`.
+async fn import_posted(
+    files: &[(String, Vec<u8>)],
+    article: usize,
+) -> (LoopbackServer, Db, infinidysk_db::HistoryEntry) {
     let posted: Vec<_> = files
         .iter()
         .enumerate()
-        .map(|(i, (name, v))| (name, post(&format!("v{i}"), name, v, 16 << 10), v.len()))
+        .map(|(i, (name, v))| (name, post(&format!("v{i}"), name, v, article), v.len()))
         .collect();
     let xml = nzb(&posted
         .iter()
-        .map(|(n, a, len)| (n.as_str(), a.as_slice(), *len, 16 << 10))
+        .map(|(n, a, len)| (n.as_str(), a.as_slice(), *len, article))
         .collect::<Vec<_>>());
     let articles = posted.into_iter().flat_map(|(_, a, _)| a).collect();
-    let (_server, queue) = setup(articles).await;
+    let (server, queue) = setup(articles).await;
     let db = queue.db().clone();
-    run(&queue, &db, &xml).await
+    let history = run(&queue, &db, &xml).await;
+    (server, db, history)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_volumes_import_from_the_articles_read_for_their_headers() {
+    // Three articles per volume, each longer than the ends an import keeps of it.
+    const ARTICLE: usize = 100_000;
+    let video = mkv(1_200_000, 5);
+    let rar: Vec<_> = rar5_set("Clip.mkv", &video, 4)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("q{i}x7k2m9p4w"), v))
+        .collect();
+    let archive = sevenzip(&[("Clip.mkv", &video)]);
+    let sevenzip: Vec<_> = archive
+        .chunks(archive.len().div_ceil(4))
+        .enumerate()
+        .map(|(i, v)| (format!("x.7z.{:03}", i + 1), v.to_vec()))
+        .collect();
+    // BODY requests as when whole articles were kept: the first and last article of each
+    // volume, and one more for 7z.
+    for (files, bodies) in [(rar, 8), (sevenzip, 9)] {
+        let (server, db, history) = import_posted(&files, ARTICLE).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        let Some(FileMeta::Multipart(m)) = meta(&db, "/content/tv/job/job.mkv").await else {
+            panic!("member imported as multipart")
+        };
+        let read: Vec<u8> = m
+            .parts
+            .iter()
+            .flat_map(|p| {
+                let id = &p.segments.items[0].id;
+                let (volume, _) = id[1..].split_once('-').unwrap();
+                let volume = &files[volume.parse::<usize>().unwrap()].1;
+                volume[usize::try_from(p.data.start).unwrap()..usize::try_from(p.data.end).unwrap()]
+                    .to_vec()
+            })
+            .collect();
+        assert!(read == video, "{} volumes map the member", files.len());
+        assert_eq!(server.body_commands(), bodies, "{}", files[0].0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

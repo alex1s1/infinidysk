@@ -46,6 +46,13 @@ const PAR2_MAX_ARTICLES: usize = 64;
 const PAR2_TOTAL_BYTES: usize = 128_000_000;
 const PAR2_TOTAL_ARTICLES: usize = 256;
 const STAT_ATTEMPTS: usize = 3;
+/// Bytes kept from the start of an article read only for its headers: what
+/// [`infinidysk_par2::hash_16k`] reads, and room for the headers opening a volume.
+const HEAD: usize = 16 << 10;
+/// Bytes kept from the end of a volume's last article: the headers closing a volume, which
+/// can carry more than an end-of-archive header (seen: 21 KB of them after a RAR set's
+/// last member). Headers reaching further back are read whole, from a provider.
+const TAIL: usize = 64 << 10;
 /// Archive key derivations running at once across all imports: half the cores, at least one,
 /// so the rest stay free for playback.
 static DERIVATIONS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(derivation_slots()));
@@ -312,8 +319,112 @@ struct Input {
     source: NameSource,
     kind: Kind,
     ids: Vec<String>,
-    first: Option<Body>,
+    first: Option<First>,
     proof: Option<Par2Proof>,
+}
+
+/// What a job keeps of an article body: all of it, or only its first [`HEAD`] bytes
+/// and its last few, where archive headers and the edges of members lie.
+#[derive(Clone)]
+struct Held {
+    /// Decoded length of the whole body.
+    len: u64,
+    head: Bytes,
+    /// Empty when `head` is the whole body.
+    tail: Bytes,
+}
+
+impl Held {
+    fn whole(data: Bytes) -> Self {
+        Self {
+            len: data.len() as u64,
+            head: data,
+            tail: Bytes::new(),
+        }
+    }
+
+    /// The first [`HEAD`] and last `tail` bytes of `data`, copied so the body itself is
+    /// freed.
+    fn ends(data: &Bytes, tail: usize) -> Self {
+        if data.len() <= HEAD + tail {
+            return Self::whole(data.clone());
+        }
+        Self {
+            len: data.len() as u64,
+            head: Bytes::copy_from_slice(&data[..HEAD]),
+            tail: Bytes::copy_from_slice(&data[data.len() - tail..]),
+        }
+    }
+
+    /// The whole body, when it is kept.
+    fn data(&self) -> Option<&Bytes> {
+        (self.head.len() as u64 == self.len).then_some(&self.head)
+    }
+
+    /// Bytes `range` of the body, when they are kept.
+    fn get(&self, range: Range<u64>) -> Option<&[u8]> {
+        let tail_at = self.len - self.tail.len() as u64;
+        let (from, start) = if range.end <= self.head.len() as u64 {
+            (&self.head, 0)
+        } else if range.start >= tail_at {
+            (&self.tail, tail_at)
+        } else {
+            return None;
+        };
+        from.get(
+            usize::try_from(range.start - start).ok()?..usize::try_from(range.end - start).ok()?,
+        )
+    }
+}
+
+/// A file's first article: where yEnc places it, and what the job keeps of it.
+#[derive(Clone)]
+struct First {
+    offset: u64,
+    file_size: u64,
+    total: Option<u32>,
+    held: Held,
+}
+
+impl First {
+    /// Keeps only the ends of the first article of a later volume of file `name`, posted
+    /// in `articles` articles: its headers are all later steps read from it.
+    fn new(body: Body, name: &str, articles: usize) -> Self {
+        let held = if later_volume(name, &body.data) {
+            Held::ends(&body.data, if articles == 1 { TAIL } else { 0 })
+        } else {
+            Held::whole(body.data)
+        };
+        Self {
+            offset: body.offset,
+            file_size: body.file_size,
+            total: body.total,
+            held,
+        }
+    }
+}
+
+/// Whether file `name`, starting with `head`, is a later volume of an archive or split
+/// set. Members, and so their first health check, usually start in the first volume,
+/// which is read whole. Unknown is not later.
+fn later_volume(name: &str, head: &[u8]) -> bool {
+    if head.starts_with(PAR2_MAGIC) {
+        return false;
+    }
+    if matches!(
+        infinidysk_archive::detect(head),
+        Some(Format::Rar4 | Format::Rar5)
+    ) {
+        // The main header says; past it, the first file header ends the look.
+        let mut scanner = rar::Scanner::new();
+        return matches!(scanner.next(0, head), Ok(rar::Step::Entry(_))) && !scanner.volume().first;
+    }
+    match names::classify(name) {
+        Kind::SevenZip { volume, .. } => volume > 0,
+        // `.000` or `.001` starts a split set.
+        Kind::Split { volume, .. } => volume > 1,
+        _ => false,
+    }
 }
 
 /// A file read through its segments: a posted file, or an archive member that is itself
@@ -341,8 +452,8 @@ struct Job {
     /// Extra filename globs to drop.
     blocklist: Vec<String>,
     /// Validated bodies by message-id: first and last segments and archive headers, read
-    /// again by later steps.
-    bodies: Mutex<HashMap<String, Bytes>>,
+    /// again by later steps. Articles read only for headers keep just their ends.
+    bodies: Mutex<HashMap<String, Held>>,
     /// Archive password from the NZB name or its metadata.
     password: Option<String>,
     /// Keys derived from `password`, once per KDF: volumes of a set share one salt.
@@ -358,8 +469,21 @@ impl Job {
         names::is_blocked(name, &self.blocklist)
     }
 
-    fn bodies(&self) -> MutexGuard<'_, HashMap<String, Bytes>> {
+    fn bodies(&self) -> MutexGuard<'_, HashMap<String, Held>> {
         self.bodies.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Bytes `range` of article `id` and its decoded length, when the job keeps them and
+    /// no repair may replace the article.
+    fn held(&self, id: &str, range: Range<u64>) -> Option<(Vec<u8>, u64)> {
+        if self
+            .client
+            .may_repair(infinidysk_nntp::RepairKey::Article(id))
+        {
+            return None;
+        }
+        let held = self.bodies().get(id).cloned()?;
+        Some((held.get(range)?.to_vec(), held.len))
     }
 
     /// Takes a request slot, traced from now until [`Job::done`].
@@ -406,7 +530,7 @@ impl Articles for Job {
 
     fn body<'a>(&'a self, id: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
         Box::pin(async move {
-            let cached = self.bodies().get(id).cloned();
+            let cached = self.bodies().get(id).and_then(Held::data).cloned();
             if let Some(data) = &cached
                 && !self
                     .client
@@ -513,8 +637,16 @@ async fn plan(
         );
     job.progress.plan(Step::Headers, nzb.files.len() + rest);
     let firsts = join_all(nzb.files.iter().map(|f| {
-        let (job, id) = (Arc::clone(job), f.segments[0].id.clone());
-        async move { fetch(&job, &id, Some(0)).await }
+        let (job, id, name, articles) = (
+            Arc::clone(job),
+            f.segments[0].id.clone(),
+            f.name().to_owned(),
+            f.segments.len(),
+        );
+        async move {
+            let body = fetch(&job, &id, Some(0)).await?;
+            Ok::<_, Error>(body.map(|body| First::new(body, &name, articles)))
+        }
     }))
     .await
     .into_iter()
@@ -531,11 +663,11 @@ async fn plan(
         .map(|(file, first)| {
             let matched = first.as_ref().and_then(|b| {
                 let bytes = file.bytes();
-                let whole_16k = b.data.len() >= 16 << 10 || b.data.len() as u64 == b.file_size;
+                let whole_16k = b.held.len >= 16 << 10 || b.held.len == b.file_size;
                 if b.offset != 0 || !whole_16k {
                     return None;
                 }
-                let hash = infinidysk_par2::hash_16k(&b.data);
+                let hash = infinidysk_par2::hash_16k(&b.held.head);
                 let mut matches = par2.iter().filter(|(_, _, f)| {
                     f.hash_16k == hash && f.length <= bytes && f.length * 100 >= bytes * 95
                 });
@@ -557,7 +689,7 @@ async fn plan(
             let kind = match (names::classify(&name), first.as_ref()) {
                 (Kind::Par2, _) => Kind::Par2,
                 (kind, None) => kind,
-                (kind, Some(b)) => match (kind, infinidysk_archive::detect(&b.data)) {
+                (kind, Some(b)) => match (kind, infinidysk_archive::detect(&b.held.head)) {
                     (kind @ Kind::Rar { .. }, Some(Format::Rar4 | Format::Rar5)) => kind,
                     (Kind::Rar { .. }, _) => Kind::Plain,
                     (Kind::Plain, Some(Format::Rar4 | Format::Rar5)) => Kind::Rar {
@@ -968,15 +1100,16 @@ async fn stat(job: &Job, id: &str) -> Result<bool, Error> {
 async fn read_par2(
     job: &Job,
     nzb: &Nzb,
-    firsts: &[Option<Body>],
+    firsts: &[Option<First>],
 ) -> Result<Vec<(Option<infinidysk_par2::Id>, u64, infinidysk_par2::File)>, Error> {
-    let mut candidates: Vec<usize> = (0..firsts.len())
-        .filter(|&i| {
-            firsts[i]
-                .as_ref()
-                .is_some_and(|b| b.data.starts_with(PAR2_MAGIC))
-        })
-        .collect();
+    // PAR2 bodies are held whole.
+    let par2 = |i: usize| {
+        firsts[i]
+            .as_ref()
+            .and_then(|b| b.held.data())
+            .filter(|data| data.starts_with(PAR2_MAGIC))
+    };
+    let mut candidates: Vec<usize> = (0..firsts.len()).filter(|&i| par2(i).is_some()).collect();
     candidates.sort_by_key(|&i| {
         let file = &nzb.files[i];
         (
@@ -996,8 +1129,8 @@ async fn read_par2(
         }
         let mut reader = infinidysk_par2::Reader::default();
         let limit = PAR2_MAX_BYTES.min(PAR2_TOTAL_BYTES - bytes);
-        if let Some(b) = &firsts[i]
-            && !reader.push_bounded(&b.data, limit)
+        if let Some(data) = par2(i)
+            && !reader.push_bounded(data, limit)
         {
             continue;
         }
@@ -1053,9 +1186,8 @@ async fn read_par2(
     // file too; its already buffered header shows the set without a download.
     let known: Vec<_> = files.iter().filter_map(|f| f.0).collect();
     let unread = skipped.iter().any(|&i| {
-        firsts[i]
-            .as_ref()
-            .and_then(|b| b.data.get(32..48))
+        par2(i)
+            .and_then(|data| data.get(32..48))
             .is_some_and(|set| !known.iter().any(|known| known[..] == *set))
     });
     if unread {
@@ -1092,13 +1224,13 @@ async fn layout(
     job: &Arc<Job>,
     name: String,
     ids: Vec<String>,
-    first: Body,
+    first: First,
     proof: Option<Par2Proof>,
     gap: bool,
     archive: bool,
 ) -> Result<Volume, Error> {
     let n = ids.len() as u64;
-    let part = first.data.len() as u64;
+    let part = first.held.len;
     let total = first.file_size;
     let last = total
         .checked_sub(part * (n - 1))
@@ -1128,7 +1260,7 @@ async fn layout(
                 (Some(last), Some(b))
                     if b.offset == part * (n - 1) && b.data.len() as u64 == last =>
                 {
-                    cached.push((ids[tail].clone(), b.data));
+                    cached.push((ids[tail].clone(), Held::ends(&b.data, TAIL)));
                     trusted = true;
                     uniform(ids, last)
                 }
@@ -1142,7 +1274,7 @@ async fn layout(
                 {
                     tracing::debug!(file = name, claimed = total, "posted size disproved");
                     let last = b.data.len() as u64;
-                    cached.push((ids[tail].clone(), b.data));
+                    cached.push((ids[tail].clone(), Held::ends(&b.data, TAIL)));
                     trusted = true;
                     uniform(ids, last)
                 }
@@ -1158,7 +1290,7 @@ async fn layout(
         }
         _ => measure(job, &name, &ids, complete, short).await?,
     };
-    cached.push((head, first.data));
+    cached.push((head, first.held));
     job.bodies().extend(cached);
     let end = sizes.iter().map(|&(_, size)| size).sum();
     let segments: Vec<Segment> = sizes
@@ -1435,7 +1567,22 @@ impl Volume {
                 ..usize::try_from(range.end).expect("within a segment in memory");
             data[r].to_vec()
         };
-        let cached = !segment.id.is_empty() && job.bodies().contains_key(&segment.id);
+        if !segment.id.is_empty()
+            && let Some((part, len)) = job.held(&segment.id, range.clone())
+        {
+            if len != u64::from(segment.size) {
+                return Err(failed(format!(
+                    "{}: segment sizes disagree with the yEnc headers",
+                    self.name
+                )));
+            }
+            return Ok(part);
+        }
+        let cached = !segment.id.is_empty()
+            && job
+                .bodies()
+                .get(&segment.id)
+                .is_some_and(|held| held.data().is_some());
         let data = if job.inspected() && !cached && !segment.id.is_empty() {
             fetch(job, &segment.id, begin)
                 .await?
@@ -1465,7 +1612,7 @@ impl Volume {
         }
         let out = slice(&data);
         if !segment.id.is_empty() {
-            job.bodies().insert(segment.id.clone(), data);
+            job.bodies().insert(segment.id.clone(), Held::whole(data));
         }
         Ok(out)
     }
@@ -2426,6 +2573,201 @@ mod tests {
         set: None,
     };
 
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!(
+            "{}/../archive/tests/fixtures/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn held_bodies_serve_only_the_bytes_they_keep() {
+        let data: Bytes = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let held = Held::ends(&data, TAIL);
+        assert_eq!(held.len, 100_000);
+        assert_eq!(held.head.len() + held.tail.len(), HEAD + TAIL);
+        assert!(held.data().is_none());
+        assert_eq!(held.get(0..8), Some(&data[..8]));
+        let tail = (100_000 - TAIL) as u64;
+        assert_eq!(
+            held.get(tail..tail + 14),
+            Some(&data[100_000 - TAIL..][..14])
+        );
+        assert_eq!(held.get(99_986..100_000), Some(&data[99_986..]));
+        let edge = HEAD as u64;
+        assert_eq!(held.get(edge - 1..edge + 1), None);
+        assert_eq!(held.get(tail - 1..tail + 1), None);
+        let head_only = Held::ends(&data, 0);
+        assert_eq!(head_only.get(99_999..100_000), None);
+        assert!(head_only.data().is_none());
+        let short = data.slice(..HEAD + TAIL);
+        assert_eq!(Held::ends(&short, TAIL).data(), Some(&short));
+    }
+
+    #[test]
+    fn only_later_volumes_keep_just_their_ends() {
+        for (name, later) in [
+            ("Rar4.multi.part01.rar", false),
+            ("Rar4.multi.part02.rar", true),
+            ("Rar5.multi.none.part01.rar", false),
+            ("Rar5.multi.none.part03.rar", true),
+        ] {
+            let data = fixture(name);
+            // The headers decide; an obfuscated name says nothing.
+            let head = &data[..HEAD.min(data.len())];
+            assert_eq!(later_volume("q7x2m9p4", head), later, "{name}");
+        }
+        let data = [0; 64];
+        assert!(later_volume("a.7z.002", &data));
+        assert!(!later_volume("a.7z.001", &data));
+        assert!(later_volume("a.mkv.002", &data));
+        assert!(!later_volume("a.mkv.001", &data));
+        assert!(!later_volume("a.mkv", &data));
+        assert!(!later_volume("a.7z.002", PAR2_MAGIC));
+    }
+
+    /// Plans `files` posted in `article`-byte articles from a loopback server.
+    async fn plan_posted(
+        files: &[(String, Vec<u8>)],
+        article: usize,
+    ) -> (
+        infinidysk_testkit::LoopbackServer,
+        Arc<Job>,
+        Nzb,
+        Vec<Output>,
+    ) {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::{LoopbackServer, post};
+
+        let mut articles = Vec::new();
+        let mut nzb = Nzb::default();
+        for (i, (name, data)) in files.iter().enumerate() {
+            let posted = post(&format!("v{i}"), name, data, article);
+            nzb.files.push(nzb::File {
+                subject: name.clone(),
+                date: None,
+                segments: posted
+                    .iter()
+                    .zip(1..)
+                    .map(|(a, number)| nzb::Segment {
+                        id: a.message_id.clone(),
+                        bytes: u32::try_from(article).unwrap(),
+                        number,
+                    })
+                    .collect(),
+                gap: false,
+            });
+            articles.extend(posted);
+        }
+        let server = LoopbackServer::start(articles).await.unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Arc::new(Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+            key: "test".to_owned(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]));
+        let job = job(
+            &client,
+            &Rules::default(),
+            None,
+            Arc::default(),
+            None,
+            None,
+            false,
+        );
+        let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default())
+            .await
+            .unwrap();
+        (server, job, nzb, outputs)
+    }
+
+    fn kept(job: &Job) -> usize {
+        job.bodies()
+            .values()
+            .map(|held| held.head.len() + held.tail.len())
+            .sum()
+    }
+
+    fn ranges(output: &Output) -> Vec<(u64, u64)> {
+        let FileMeta::Multipart(m) = &output.meta else {
+            panic!("a set member is multipart")
+        };
+        m.parts.iter().map(|p| (p.data.start, p.data.end)).collect()
+    }
+
+    #[tokio::test]
+    async fn a_rar_set_keeps_only_the_ends_of_articles_read_for_headers() {
+        // Two articles per volume; the first longer than its kept start.
+        const ARTICLE: usize = 60_000;
+        let vols: Vec<_> = (1..=3)
+            .map(|i| {
+                (
+                    format!("q7x2m9p4{i}"),
+                    fixture(&format!("Rar5.multi.none.part0{i}.rar")),
+                )
+            })
+            .collect();
+        let (server, job, nzb, outputs) = plan_posted(&vols, ARTICLE).await;
+
+        let [output] = &outputs[..] else {
+            panic!("one member")
+        };
+        assert_eq!(
+            ranges(output),
+            [(44, 100_044), (45, 100_045), (49, 100_049)]
+        );
+        // Each volume's first and last article, once.
+        assert_eq!(server.body_commands(), 6);
+        // The member starts in the first volume's first article, kept whole; later
+        // volumes keep the start of theirs. Last articles shorter than both ends stay whole.
+        let lasts: usize = vols.iter().map(|(_, v)| v.len() - ARTICLE).sum();
+        assert_eq!(kept(&job), ARTICLE + 2 * HEAD + lasts);
+
+        // A reader of whole bodies gets the whole article, read again.
+        let id = &nzb.files[1].segments[0].id;
+        let body = job.body(id, None).await.unwrap();
+        assert_eq!(body.as_ref(), &vols[1].1[..ARTICLE]);
+        assert_eq!(server.body_commands(), 7);
+    }
+
+    #[tokio::test]
+    async fn a_split_set_keeps_only_the_ends_of_its_later_and_last_articles() {
+        // Three articles per volume, each longer than both ends together.
+        const ARTICLE: usize = 100_000;
+        let data: Vec<u8> = (0..600_000u32).map(|i| (i % 251) as u8).collect();
+        let vols: Vec<_> = data
+            .chunks(300_000)
+            .zip(1..)
+            .map(|(v, i)| (format!("a.mkv.{i:03}"), v.to_vec()))
+            .collect();
+        let (server, job, _, outputs) = plan_posted(&vols, ARTICLE).await;
+
+        let [output] = &outputs[..] else {
+            panic!("one joined file")
+        };
+        assert_eq!(ranges(output), [(0, 300_000), (0, 300_000)]);
+        assert_eq!(server.body_commands(), 4);
+        // Whole: the first volume's first article. Start only: the later volume's first.
+        // Both ends: each volume's last.
+        assert_eq!(kept(&job), ARTICLE + HEAD + 2 * (HEAD + TAIL));
+    }
+
     #[tokio::test]
     async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities() {
         use infinidysk_nntp::RepairKey;
@@ -2486,9 +2828,11 @@ mod tests {
             waits: Mutex::default(),
         });
         job.bodies()
-            .insert(String::new(), Bytes::from_static(b"bad"));
-        job.bodies()
-            .insert("named@loopback".into(), Bytes::from_static(b"old"));
+            .insert(String::new(), Held::whole(Bytes::from_static(b"bad")));
+        job.bodies().insert(
+            "named@loopback".into(),
+            Held::whole(Bytes::from_static(b"old")),
+        );
         let output = |file: u8| Output {
             path: vec![format!("source-{file}.bin")],
             origin: POSTED,
@@ -2543,7 +2887,10 @@ mod tests {
                 .as_ref(),
             b"new"
         );
-        assert_eq!(job.bodies().get("").unwrap().as_ref(), b"bad");
+        assert_eq!(
+            job.bodies().get("").unwrap().data().unwrap().as_ref(),
+            b"bad"
+        );
         corrupt.store(true, Ordering::Relaxed);
         assert!(matches!(
             check_articles(&job, vec![output(1)], 100).await,
