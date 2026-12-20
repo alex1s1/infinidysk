@@ -541,6 +541,15 @@ enum WindowState {
     Steady,
 }
 
+/// How far a [`SegmentReader`] runs ahead of its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pacing {
+    /// A bounded range is queued whole up to the prefetch; an open one ramps up.
+    Range,
+    /// Bounded or not, read-ahead grows with the bytes the caller takes.
+    Paced,
+}
+
 /// [`AsyncRead`] + [`AsyncSeek`] over a [`Layout`]. Keeps up to `prefetch` segments in
 /// flight ahead of the read position; a seek inside that window keeps them.
 pub struct SegmentReader {
@@ -560,6 +569,10 @@ pub struct SegmentReader {
     /// The caller's range ends before the file does, so it is read whole: the window
     /// opens fully at once.
     bounded: bool,
+    /// How far read-ahead runs ahead of the caller; see [`Self::with_paced_read_ahead`].
+    pacing: Pacing,
+    /// The segment the window last reset at.
+    opened: usize,
     /// Fires once the newest scheduled fetch holds its budget.
     acquired: Option<oneshot::Receiver<()>>,
     pos: u64,
@@ -629,6 +642,8 @@ impl SegmentReader {
             cache: None,
             end,
             bounded: false,
+            pacing: Pacing::Range,
+            opened: usize::MAX,
             acquired: None,
             pos: 0,
             pending: VecDeque::new(),
@@ -700,6 +715,22 @@ impl SegmentReader {
     #[must_use]
     pub fn with_budget(mut self, budget: Budget) -> Self {
         self.budget = Some(budget);
+        self
+    }
+
+    /// Read-ahead grows with the bytes the caller takes, bounded range or not: it opens at
+    /// the open-ended floor (8 MB, or 16 MiB but at most one segment per connection when
+    /// the segment being read is 1 MiB or larger) and grows to `2.5x` the bytes delivered
+    /// since the last far seek, up to `prefetch`. The window is counted in the real sizes
+    /// of the segments ahead, so layouts that mix article sizes neither overfetch nor
+    /// starve, and an open range queues no more than without it until its first segment
+    /// is read. On layouts of equal segments an open range queues exactly what it does
+    /// without it. Default off: a bounded range is queued whole up to `prefetch`, which a
+    /// client that closes the range early downloads anyway. The range end, prewarm and
+    /// startup policy are unchanged.
+    #[must_use]
+    pub const fn with_paced_read_ahead(mut self, paced: bool) -> Self {
+        self.pacing = if paced { Pacing::Paced } else { Pacing::Range };
         self
     }
 
@@ -881,6 +912,7 @@ impl SegmentReader {
         if index < self.head || index > self.next {
             self.abort_all();
             (self.head, self.next, self.consumed_bytes) = (index, index, 0);
+            self.opened = index;
             self.note(Event::Window {
                 segment: segment_id(index),
             });
@@ -978,9 +1010,17 @@ impl SegmentReader {
     /// delivered bytes (`2.5x`) from a segment-size-appropriate floor so short seeks stay
     /// bounded while sequential playback reaches full `prefetch` by 24 MB delivered.
     fn ahead(&self) -> usize {
+        if self.pacing == Pacing::Paced {
+            return self.paced_ahead();
+        }
         if self.bounded {
             return self.prefetch;
         }
+        self.open_ahead()
+    }
+
+    /// [`Self::ahead`] for an open-ended range.
+    fn open_ahead(&self) -> usize {
         let step = self.layout.segments.first().map_or(1, |s| s.size.max(1));
         let ramped = self.consumed_bytes.saturating_mul(RAMP_NUM) / RAMP_DEN;
         if step >= RAMP_SEGMENT_BYTES {
@@ -994,6 +1034,38 @@ impl SegmentReader {
         usize::try_from(target_bytes.div_ceil(step))
             .unwrap_or(usize::MAX)
             .clamp(1, self.prefetch)
+    }
+
+    /// [`Self::ahead`] for [`Self::with_paced_read_ahead`]: the segments from `head` that
+    /// start within the open-ended ramp's target bytes, counted in their real sizes, so a
+    /// bounded range ramps like an open one. The floor follows the size of the segment
+    /// being read. An open range also stays within the open-ended opening until its first
+    /// segment is read, so a probe never queues more than it did.
+    fn paced_ahead(&self) -> usize {
+        let segments = &self.layout.segments;
+        let Some(head) = segments.get(self.head) else {
+            return 1;
+        };
+        let size = head.size.max(1);
+        let floor = if size >= RAMP_SEGMENT_BYTES {
+            (INITIAL_AHEAD_BYTES / size)
+                .max(4)
+                .min(u64::try_from(self.initial).unwrap_or(u64::MAX))
+                .saturating_mul(size)
+        } else {
+            SMALL_INITIAL_AHEAD_BYTES
+        };
+        let target = floor.max(self.consumed_bytes.saturating_mul(RAMP_NUM) / RAMP_DEN);
+        let limit = self.layout.start(self.head).saturating_add(target);
+        // Segments after `head` that start before `limit`, plus `head` itself.
+        let fits = self.layout.ends[self.head..].partition_point(|&end| end < limit) + 1;
+        let fits = fits.clamp(1, self.prefetch);
+        let reading = (self.pos < self.layout.len()).then(|| self.layout.locate(self.pos));
+        if self.bounded || reading != Some(self.opened) {
+            fits
+        } else {
+            fits.min(self.open_ahead())
+        }
     }
 
     fn schedule(&mut self, read_index: usize) {
