@@ -34,7 +34,7 @@ use tokio::time;
 
 use super::{
     KIB, READ_SIZE, SEED, SEEK_BYTES, SEEK_POINTS, Scenario, Scratch, client, generate, paced,
-    usage, wait_for_idle,
+    paced_read_ahead, usage, wait_for_idle,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -139,7 +139,8 @@ impl Fixture {
         let mut reader =
             SegmentReader::new(Arc::clone(&self.client), Arc::clone(&self.layout), prefetch)
                 .with_prewarm(false)
-                .with_cache(Arc::clone(cache));
+                .with_cache(Arc::clone(cache))
+                .with_paced_read_ahead(paced_read_ahead());
         if !open_ended {
             reader.set_end(range.end as u64);
         }
