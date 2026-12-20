@@ -21,8 +21,8 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    KIB, REPETITIONS, SEED, Scratch, Trace, client, generate, plain, read, seek_read, usage,
-    wait_for_idle,
+    KIB, REPETITIONS, SEED, SEEK_BYTES, Scratch, Trace, client, generate, plain, read, seek_read,
+    usage, wait_for_idle,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -341,7 +341,7 @@ pub(super) fn run(
                 // Whether repair ran across the seek, so overlapping and later seeks are not mixed; par2-idle is the control.
                 let active = || repair.as_ref().is_some_and(|job| !job.is_finished());
                 let seek_started = active();
-                let (seek_first, seek_full) = seek_read(&client, &layout, scenario.prefetch(), layout.len()/2, true).await?;
+                let (seek_first, seek_full) = seek_read(&client, &layout, scenario.prefetch(), layout.len()/2, Some(layout.len()/2 + SEEK_BYTES), SEEK_BYTES).await?;
                 let seek_repair = match (repair.is_some(), seek_started, active()) {
                     (false, _, _) => "none",
                     (true, true, true) => "throughout",

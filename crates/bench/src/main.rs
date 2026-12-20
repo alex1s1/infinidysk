@@ -5,6 +5,8 @@
 //!
 //! `--trace` traces each timed read and prints where the last one stalled.
 //! `--scenario disk-` selects the disk-cache workloads documented in `disk_bench.rs`.
+//!
+//! `BENCH_PACED=1` builds every reader with `SegmentReader::with_paced_read_ahead`.
 
 #![allow(clippy::cast_precision_loss)] // Byte counts stay far below 2^52.
 
@@ -358,6 +360,20 @@ const SEEK_SCENARIO: &str = "seek-8mb-w4";
 /// reader that is dropped with its window still in flight.
 const SEEK_POINTS: [u64; 6] = [10, 250, 500, 750, 950, 100];
 const SEEK_BYTES: u64 = 8_000_000;
+/// The range players ask for, read whole on a fresh reader per range or cut early.
+const RANGE_BYTES: u64 = 32 * MIB as u64;
+/// Ranges read before the client drops them.
+const CUT_BYTES: u64 = MIB as u64;
+/// Overlapping ranges, as Apple players ask: each read this far, the next this much later.
+const OVERLAP_CUT: u64 = 10 * MIB as u64;
+const OVERLAP_STEP: u64 = 7 * MIB as u64;
+/// Open-ended seeks read this much before the client moves on.
+const SEEK_CUT: u64 = 4 * MIB as u64;
+
+/// Whether readers pace read-ahead to the bytes taken (`BENCH_PACED=1`).
+fn paced_read_ahead() -> bool {
+    std::env::var("BENCH_PACED").is_ok_and(|v| v == "1")
+}
 
 /// Prints median and worst time to first byte and to [`SEEK_BYTES`] across seeks, for
 /// open-ended reads and for reads bounded to [`SEEK_BYTES`].
@@ -380,12 +396,21 @@ fn seeks(
     for bounded in [false, true] {
         let (mut first, mut full) = (Vec::new(), Vec::new());
         client_rt.block_on(async {
-            seek_read(&client, &layout, scenario.prefetch(), 0, bounded).await?;
+            let end = bounded.then_some(SEEK_BYTES);
+            seek_read(&client, &layout, scenario.prefetch(), 0, end, SEEK_BYTES).await?;
             for _ in 0..REPETITIONS {
                 for permille in SEEK_POINTS {
                     let offset = layout.len() * permille / 1000;
-                    let (a, b) =
-                        seek_read(&client, &layout, scenario.prefetch(), offset, bounded).await?;
+                    let end = bounded.then_some(offset + SEEK_BYTES);
+                    let (a, b) = seek_read(
+                        &client,
+                        &layout,
+                        scenario.prefetch(),
+                        offset,
+                        end,
+                        SEEK_BYTES,
+                    )
+                    .await?;
                     first.push(a);
                     full.push(b);
                 }
@@ -402,28 +427,114 @@ fn seeks(
             "{name:<24} ttfb p50={first_p50:.0}ms max={first_max:.0}ms  8MB p50={full_p50:.0}ms max={full_max:.0}ms"
         );
     }
+    ranges(&client, &layout, scenario.prefetch(), &server, client_rt)
+}
+
+/// Prints MB/s for the whole file read as consecutive [`RANGE_BYTES`] ranges, a fresh reader
+/// each, and provider bytes per byte read for ranges dropped after [`CUT_BYTES`].
+fn ranges(
+    client: &Arc<Client>,
+    layout: &Arc<Layout>,
+    prefetch: usize,
+    server: &LoopbackServer,
+    client_rt: &Runtime,
+) -> Result<(), Box<dyn Error>> {
+    let len = layout.len();
+    let mut rates = Vec::new();
+    for _ in 0..REPETITIONS {
+        let start = Instant::now();
+        client_rt.block_on(async {
+            let mut offset = 0;
+            while offset < len {
+                let end = (offset + RANGE_BYTES).min(len);
+                seek_read(client, layout, prefetch, offset, Some(end), end - offset).await?;
+                offset = end;
+            }
+            Ok::<_, std::io::Error>(())
+        })?;
+        rates.push(len as f64 / 1e6 / start.elapsed().as_secs_f64());
+    }
+    rates.sort_by(f64::total_cmp);
+    let settled = |rt: &Runtime| {
+        rt.block_on(async {
+            let mut last = server.total_wire_bytes();
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let now = server.total_wire_bytes();
+                if now == last {
+                    return now;
+                }
+                last = now;
+            }
+        })
+    };
+    let before = settled(client_rt);
+    let cuts = 8_u64;
+    client_rt.block_on(async {
+        for i in 0..cuts {
+            let offset = len * (i * 2 + 1) / (cuts * 2 + 1);
+            let end = (offset + RANGE_BYTES).min(len);
+            seek_read(client, layout, prefetch, offset, Some(end), CUT_BYTES).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    })?;
+    let wire = settled(client_rt) - before;
+    // A player's overlapping ranges: each cut at 10 MiB, the next 7 MiB on.
+    let before = settled(client_rt);
+    let (mut offset, mut read) = (len / 7, 0);
+    client_rt.block_on(async {
+        for _ in 0..12 {
+            let end = (offset + RANGE_BYTES).min(len);
+            seek_read(client, layout, prefetch, offset, Some(end), OVERLAP_CUT).await?;
+            read += OVERLAP_CUT;
+            offset += OVERLAP_STEP;
+        }
+        Ok::<_, std::io::Error>(())
+    })?;
+    let overlap = settled(client_rt) - before;
+    // Open seeks taking 4 MiB each.
+    let before = settled(client_rt);
+    client_rt.block_on(async {
+        for i in 0..cuts {
+            let offset = len * (i * 2 + 1) / (cuts * 2 + 1);
+            seek_read(client, layout, prefetch, offset, None, SEEK_CUT).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    })?;
+    let seeks = settled(client_rt) - before;
+    println!(
+        "{:<24} p50={:.1}MB/s min={:.1}MB/s  wire/read: 1MiB-cuts={:.2} overlap-10MiB={:.2} open-4MiB={:.2}",
+        "ranges-32mib-w4",
+        rates[rates.len() / 2],
+        rates[0],
+        wire as f64 / (cuts * CUT_BYTES) as f64,
+        overlap as f64 / read as f64,
+        seeks as f64 / (cuts * SEEK_CUT) as f64
+    );
     Ok(())
 }
 
-/// Milliseconds to the first byte and to [`SEEK_BYTES`] read from `offset`.
+/// Milliseconds to the first byte and to `bytes` read from `offset`, the caller's range
+/// ending at `end` if given.
 async fn seek_read(
     client: &Arc<Client>,
     layout: &Arc<Layout>,
     prefetch: usize,
     offset: u64,
-    bounded: bool,
+    end: Option<u64>,
+    bytes: u64,
 ) -> std::io::Result<(f64, f64)> {
-    let mut reader = SegmentReader::new(Arc::clone(client), Arc::clone(layout), prefetch);
-    if bounded {
-        reader.set_end(offset + SEEK_BYTES);
+    let mut reader = SegmentReader::new(Arc::clone(client), Arc::clone(layout), prefetch)
+        .with_paced_read_ahead(paced_read_ahead());
+    if let Some(end) = end {
+        reader.set_end(end);
     }
     reader.seek(SeekFrom::Start(offset)).await?;
     let start = Instant::now();
     let (mut buf, mut total, mut first) = (vec![0; READ_SIZE], 0, None);
-    while total < SEEK_BYTES {
-        // Never past the target, so the timer stops at exactly SEEK_BYTES.
-        let want =
-            usize::try_from(SEEK_BYTES - total).map_or(buf.len(), |left| left.min(buf.len()));
+    while total < bytes {
+        // Never past the target, so the timer stops at exactly bytes.
+        let want = usize::try_from(bytes - total).map_or(buf.len(), |left| left.min(buf.len()));
         let n = reader.read(&mut buf[..want]).await?;
         if n == 0 {
             return Err(std::io::Error::new(
@@ -635,7 +746,9 @@ async fn read_concurrent(
         // Each viewer gets its own Trace so `(segment, hedge)` keys never collide across viewers.
         let viewer_trace = trace.then(|| Arc::new(Trace::new(scenario.articles * 16 + 64)));
         handles.push(tokio::spawn(async move {
-            let reader = SegmentReader::new(client, layout, prefetch).with_prewarm(prewarm);
+            let reader = SegmentReader::new(client, layout, prefetch)
+                .with_prewarm(prewarm)
+                .with_paced_read_ahead(paced_read_ahead());
             let mut reader = match viewer_trace.clone() {
                 Some(trace) => reader.with_trace(trace),
                 None => reader,
@@ -752,7 +865,9 @@ async fn read(
     trace: Option<Arc<Trace>>,
 ) -> std::io::Result<(Vec<u8>, Timing)> {
     let start = Instant::now();
-    let reader = SegmentReader::new(client, layout, scenario.prefetch()).with_prewarm(prewarm);
+    let reader = SegmentReader::new(client, layout, scenario.prefetch())
+        .with_prewarm(prewarm)
+        .with_paced_read_ahead(paced_read_ahead());
     let mut reader = match trace {
         Some(trace) => reader.with_trace(trace),
         None => reader,
@@ -784,7 +899,9 @@ async fn read_checked(
     trace: Option<Arc<Trace>>,
 ) -> std::io::Result<(usize, bool, Timing)> {
     let start = Instant::now();
-    let reader = SegmentReader::new(client, layout, scenario.prefetch()).with_prewarm(prewarm);
+    let reader = SegmentReader::new(client, layout, scenario.prefetch())
+        .with_prewarm(prewarm)
+        .with_paced_read_ahead(paced_read_ahead());
     let mut reader = match trace {
         Some(trace) => reader.with_trace(trace),
         None => reader,
