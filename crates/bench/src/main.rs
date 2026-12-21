@@ -27,7 +27,7 @@ use infinidysk_nntp::{
     Client, Credentials, Downloads, Endpoint, IoRuntime, IoRuntimeConfig, Pool, PoolConfig,
     PrimaryHooks, Provider, TlsMode,
 };
-use infinidysk_stream::{Layout, Segment, SegmentReader};
+use infinidysk_stream::{Layout, Pace, Segment, SegmentReader};
 use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::{Builder, Runtime};
@@ -370,6 +370,10 @@ const OVERLAP_STEP: u64 = 7 * MIB as u64;
 /// Open-ended seeks read this much before the client moves on.
 const SEEK_CUT: u64 = 4 * MIB as u64;
 
+/// Shared by every [`seek_read`] reader, as a server shares one per file, so consecutive
+/// ranges keep their read-ahead window.
+static PACE: std::sync::LazyLock<Pace> = std::sync::LazyLock::new(Pace::default);
+
 /// Whether readers pace read-ahead to the bytes taken (`BENCH_PACED=1`).
 fn paced_read_ahead() -> bool {
     std::env::var("BENCH_PACED").is_ok_and(|v| v == "1")
@@ -525,7 +529,8 @@ async fn seek_read(
     bytes: u64,
 ) -> std::io::Result<(f64, f64)> {
     let mut reader = SegmentReader::new(Arc::clone(client), Arc::clone(layout), prefetch)
-        .with_paced_read_ahead(paced_read_ahead());
+        .with_paced_read_ahead(paced_read_ahead())
+        .with_pace(&PACE);
     if let Some(end) = end {
         reader.set_end(end);
     }
