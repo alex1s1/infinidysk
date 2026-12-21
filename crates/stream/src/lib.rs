@@ -438,6 +438,31 @@ enum Pacing {
     Paced,
 }
 
+/// Read-ahead progress shared by the readers of one file; see [`SegmentReader::with_pace`].
+/// Holds where the last reader stopped and the bytes it had delivered since its last far
+/// seek.
+#[derive(Clone, Debug, Default)]
+pub struct Pace(Arc<std::sync::Mutex<(u64, u64)>>);
+
+impl Pace {
+    fn record(&self, pos: u64, delivered: u64) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (pos, delivered);
+    }
+
+    /// The delivered bytes a reader opening at `pos` carries on: the last reader's, if it
+    /// stopped exactly there.
+    fn carried(&self, pos: u64) -> u64 {
+        let (at, delivered) = *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if at == pos { delivered } else { 0 }
+    }
+}
+
 /// [`AsyncRead`] + [`AsyncSeek`] over a [`Layout`]. Keeps up to `prefetch` segments in
 /// flight ahead of the read position; a seek inside that window keeps them.
 pub struct SegmentReader {
@@ -460,6 +485,7 @@ pub struct SegmentReader {
     delivered: u64,
     /// The segment the window last reset at.
     opened: usize,
+    pace: Option<Pace>,
     /// Fires once the newest scheduled fetch holds its budget.
     acquired: Option<oneshot::Receiver<()>>,
     pos: u64,
@@ -518,6 +544,7 @@ impl SegmentReader {
             pacing: Pacing::Range,
             delivered: 0,
             opened: usize::MAX,
+            pace: None,
             acquired: None,
             pos: 0,
             pending: VecDeque::new(),
@@ -575,10 +602,22 @@ impl SegmentReader {
     /// no more than without it until its first segment is read. Default off: a bounded
     /// range is queued whole up to `prefetch`, which a client that closes the range early
     /// downloads anyway, and an open range opens fully once a segment is read. The range
-    /// end, prewarm and startup policy are unchanged.
+    /// end, prewarm and startup policy are unchanged. [`Self::with_pace`] carries the
+    /// window from one range to the next when a client reads a file as consecutive ranges.
     #[must_use]
     pub const fn with_paced_read_ahead(mut self, paced: bool) -> Self {
         self.pacing = if paced { Pacing::Paced } else { Pacing::Range };
+        self
+    }
+
+    /// With [`Self::with_paced_read_ahead`]: readers of one file sharing `pace` hand on the
+    /// window they grew. A reader that opens exactly where the last one stopped starts with
+    /// that reader's delivered bytes, so a client reading a file as consecutive ranges on
+    /// fresh readers keeps its read-ahead across range boundaries. A reader that opens
+    /// anywhere else, after a cut or an overlapping range, opens at the floor.
+    #[must_use]
+    pub fn with_pace(mut self, pace: &Pace) -> Self {
+        self.pace = Some(pace.clone());
         self
     }
 
@@ -718,7 +757,11 @@ impl SegmentReader {
     fn align(&mut self, index: usize) {
         if index < self.head || index > self.next {
             self.abort_all();
-            (self.head, self.next, self.consumed, self.delivered) = (index, index, 0, 0);
+            let carried = match &self.pace {
+                Some(pace) if self.pacing == Pacing::Paced => pace.carried(self.pos),
+                _ => 0,
+            };
+            (self.head, self.next, self.consumed, self.delivered) = (index, index, 0, carried);
             self.opened = index;
             self.note(Event::Window {
                 segment: segment_id(index),
@@ -811,7 +854,15 @@ impl SegmentReader {
             SMALL_INITIAL_AHEAD_BYTES
         };
         let target = floor.max(self.delivered.saturating_mul(RAMP_NUM) / RAMP_DEN);
-        let limit = self.layout.start(self.head).saturating_add(target);
+        // A bounded range counts from the read position, so a range no longer than the
+        // target is queued whole however far into its first segment it starts.
+        let from = self.layout.start(self.head);
+        let from = if self.bounded {
+            from.max(self.pos)
+        } else {
+            from
+        };
+        let limit = from.saturating_add(target);
         // Segments after `head` that start before `limit`, plus `head` itself.
         let fits = self.layout.ends[self.head..].partition_point(|&end| end < limit) + 1;
         let fits = fits.clamp(1, self.prefetch);
@@ -1267,6 +1318,9 @@ impl SegmentReader {
         buf.put_slice(&data[offset..offset + n]);
         self.pos += n as u64;
         self.delivered = self.delivered.saturating_add(n as u64);
+        if let Some(pace) = &self.pace {
+            pace.record(self.pos, self.delivered);
+        }
         Poll::Ready(Ok(()))
     }
 
@@ -1301,6 +1355,9 @@ impl SegmentReader {
         self.pos += n as u64;
         partial.serve(offset..offset + n);
         self.delivered = self.delivered.saturating_add(n as u64);
+        if let Some(pace) = &self.pace {
+            pace.record(self.pos, self.delivered);
+        }
         true
     }
 }

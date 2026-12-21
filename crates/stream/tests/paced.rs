@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use infinidysk_core::trace::{Event, Step, Trace};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-use infinidysk_stream::{Layout, Segment, SegmentReader};
+use infinidysk_stream::{Layout, Pace, Segment, SegmentReader};
 use infinidysk_testkit::{Corpus, LoopbackServer, post};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -22,6 +22,7 @@ const FLOOR: usize = 8_000_000;
 struct File {
     data: Vec<u8>,
     sizes: Vec<usize>,
+    ids: Vec<String>,
     server: LoopbackServer,
     client: Arc<Client>,
     layout: Arc<Layout>,
@@ -32,6 +33,7 @@ impl File {
         let total: usize = runs.iter().map(|(n, size)| n * size).sum();
         let data = Corpus::generate(1025, 1, total).data;
         let (mut articles, mut segments, mut sizes, mut at) = (vec![], vec![], vec![], 0);
+        let mut ids = vec![];
         for (run, &(count, size)) in runs.iter().enumerate() {
             let posted = post(
                 &format!("run{run}"),
@@ -47,6 +49,7 @@ impl File {
                     trusted: false,
                 });
                 sizes.push(size);
+                ids.push(article.message_id.clone());
             }
             articles.extend(posted);
             at += count * size;
@@ -76,6 +79,7 @@ impl File {
         Self {
             data,
             sizes,
+            ids,
             server,
             client: Arc::new(client),
             layout: Arc::new(Layout::new(segments)),
@@ -302,4 +306,88 @@ async fn a_paced_open_range_grows_with_the_bytes_read_instead_of_opening_fully()
         (5 + FLOOR / K128..=6 + FLOOR / K128).contains(&seen[1].1),
         "{seen:?}"
     );
+}
+
+/// Reads `range` whole on a fresh paced reader sharing `pace`, then reads `take` bytes of
+/// the next range from where it starts, on another fresh reader. Returns the segments the
+/// second reader queued by its first byte.
+async fn second_range(
+    file: &File,
+    pace: &Pace,
+    first: (usize, usize),
+    take: usize,
+    next: (usize, usize),
+) -> Vec<u32> {
+    let trace = Arc::new(Trace::new(100_000));
+    let mut reader = file.reader(256, true, &trace).with_pace(pace);
+    reader.set_end(first.1 as u64);
+    read_at(&mut reader, file, first.0, take).await;
+    drop(reader);
+    let trace = Arc::new(Trace::new(100_000));
+    let mut reader = file.reader(256, true, &trace).with_pace(pace);
+    reader.set_end(next.1 as u64);
+    read_at(&mut reader, file, next.0, 1).await;
+    queued(&trace)
+}
+
+/// Players read a file as consecutive ranges, each on a fresh reader. A range that starts
+/// where the last one was read to keeps the window that one grew, so it opens like the
+/// default bounded range (the whole range) instead of at the floor again.
+#[tokio::test]
+async fn a_range_that_continues_the_last_one_keeps_its_window() {
+    let file = File::serve(&[(600, K128)], 4).await;
+    let range = 256 * K128; // 32 MiB
+    let pace = Pace::default();
+    let queued = second_range(&file, &pace, (0, range), range, (range, 2 * range)).await;
+    assert_eq!(queued, (256..512).collect::<Vec<u32>>());
+}
+
+/// Only a range read to its end and continued exactly there keeps the window: the next
+/// range after one cut at 16 MiB, or overlapping ranges cut at 10 MiB and 7 MiB apart,
+/// open at the floor.
+#[tokio::test]
+async fn a_cut_or_overlapping_range_opens_at_the_floor() {
+    let file = File::serve(&[(600, K128)], 4).await;
+    let range = 256 * K128;
+    // The floor past the first article, and one more once its fetch is in.
+    let floor = FLOOR / K128 + 2;
+    for (take, next) in [(16 * MIB, range), (10 * MIB, 7 * MIB)] {
+        let pace = Pace::default();
+        let queued = second_range(&file, &pace, (0, range), take, (next, next + range)).await;
+        let first = next / K128;
+        assert!(
+            queued.len() <= floor && queued[0] as usize == first,
+            "after {take} taken, a range at {next} queued {}..={}",
+            queued[0],
+            queued.last().unwrap()
+        );
+    }
+}
+
+/// An 8 MB range that starts late in a 768,000-byte article spans 12 articles, one more
+/// than 8 MB counted from that article's start. It is queued whole at once, as without
+/// the option, instead of its last article waiting until the first one has arrived.
+#[tokio::test]
+async fn an_unaligned_range_within_the_floor_is_queued_whole() {
+    const LARGE: usize = 768_000;
+    let file = Arc::new(File::serve(&[(40, LARGE)], 20).await);
+    let from = 10 * LARGE + 700_000;
+    let mut seen = vec![];
+    for paced in [false, true] {
+        let trace = Arc::new(Trace::new(100_000));
+        let mut reader = file.reader(42, paced, &trace);
+        reader.set_end((from + FLOOR) as u64);
+        // Holding the first article keeps the reader at its opening.
+        let (arrived, release) = file.server.hold_article(&file.ids[10]);
+        let read = tokio::spawn({
+            let file = Arc::clone(&file);
+            async move { read_at(&mut reader, &file, from, 1).await }
+        });
+        arrived.await.unwrap();
+        seen.push(queued(&trace));
+        release.send(()).unwrap();
+        read.await.unwrap();
+    }
+    assert_eq!(seen[0], (10..22).collect::<Vec<u32>>());
+    assert_eq!(seen[1], seen[0]);
 }
