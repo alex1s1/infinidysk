@@ -854,15 +854,14 @@ impl SegmentReader {
             SMALL_INITIAL_AHEAD_BYTES
         };
         let target = floor.max(self.delivered.saturating_mul(RAMP_NUM) / RAMP_DEN);
-        // A bounded range counts from the read position, so a range no longer than the
-        // target is queued whole however far into its first segment it starts.
-        let from = self.layout.start(self.head);
-        let from = if self.bounded {
-            from.max(self.pos)
-        } else {
-            from
-        };
-        let limit = from.saturating_add(target);
+        // A bounded range whose last segment starts within the target of the read position
+        // is queued whole, however far into its first segment it starts.
+        if self.bounded
+            && self.layout.start(self.end.saturating_sub(1)) < self.pos.saturating_add(target)
+        {
+            return self.prefetch;
+        }
+        let limit = self.layout.start(self.head).saturating_add(target);
         // Segments after `head` that start before `limit`, plus `head` itself.
         let fits = self.layout.ends[self.head..].partition_point(|&end| end < limit) + 1;
         let fits = fits.clamp(1, self.prefetch);

@@ -364,6 +364,29 @@ async fn a_cut_or_overlapping_range_opens_at_the_floor() {
     }
 }
 
+/// The segments a reader over `range` queues at its opening, the first one held back by
+/// the provider so nothing it does later counts.
+async fn opening(file: &Arc<File>, range: (usize, usize), paced: bool) -> Vec<u32> {
+    let trace = Arc::new(Trace::new(100_000));
+    let mut reader = file.reader(42, paced, &trace);
+    reader.set_end(range.1 as u64);
+    let mut at = 0;
+    let index = file.sizes.iter().position(|&size| {
+        at += size;
+        at > range.0
+    });
+    let (arrived, release) = file.server.hold_article(&file.ids[index.unwrap()]);
+    let read = tokio::spawn({
+        let file = Arc::clone(file);
+        async move { read_at(&mut reader, &file, range.0, 1).await }
+    });
+    arrived.await.unwrap();
+    let queued = queued(&trace);
+    release.send(()).unwrap();
+    read.await.unwrap();
+    queued
+}
+
 /// An 8 MB range that starts late in a 768,000-byte article spans 12 articles, one more
 /// than 8 MB counted from that article's start. It is queued whole at once, as without
 /// the option, instead of its last article waiting until the first one has arrived.
@@ -372,22 +395,19 @@ async fn an_unaligned_range_within_the_floor_is_queued_whole() {
     const LARGE: usize = 768_000;
     let file = Arc::new(File::serve(&[(40, LARGE)], 20).await);
     let from = 10 * LARGE + 700_000;
-    let mut seen = vec![];
-    for paced in [false, true] {
-        let trace = Arc::new(Trace::new(100_000));
-        let mut reader = file.reader(42, paced, &trace);
-        reader.set_end((from + FLOOR) as u64);
-        // Holding the first article keeps the reader at its opening.
-        let (arrived, release) = file.server.hold_article(&file.ids[10]);
-        let read = tokio::spawn({
-            let file = Arc::clone(&file);
-            async move { read_at(&mut reader, &file, from, 1).await }
-        });
-        arrived.await.unwrap();
-        seen.push(queued(&trace));
-        release.send(()).unwrap();
-        read.await.unwrap();
-    }
-    assert_eq!(seen[0], (10..22).collect::<Vec<u32>>());
-    assert_eq!(seen[1], seen[0]);
+    let default = opening(&file, (from, from + FLOOR), false).await;
+    assert_eq!(default, (10..22).collect::<Vec<u32>>());
+    assert_eq!(opening(&file, (from, from + FLOOR), true).await, default);
+}
+
+/// A longer range from the same place opens at the floor counted from its first article,
+/// as an aligned one does: 11 articles, not one more for starting late in the first.
+#[tokio::test]
+async fn an_unaligned_long_range_opens_at_the_floor() {
+    const LARGE: usize = 768_000;
+    let file = Arc::new(File::serve(&[(60, LARGE)], 20).await);
+    let from = 10 * LARGE + 700_000;
+    let queued = opening(&file, (from, from + 32 * MIB), true).await;
+    // 8 MB from article 10's start ends in article 20.
+    assert_eq!(queued, (10..21).collect::<Vec<u32>>());
 }
